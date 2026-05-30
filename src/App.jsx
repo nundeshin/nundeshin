@@ -1,13 +1,20 @@
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useRef } from "react";
 import { db, storage } from "./firebase";
 import {
   collection, addDoc, onSnapshot, doc, updateDoc,
-  query, orderBy, serverTimestamp
+  query, orderBy, serverTimestamp, getDocs
 } from "firebase/firestore";
 import { ref, uploadBytes, getDownloadURL } from "firebase/storage";
 
+// ── 초대 코드 ──
+const CODES = {
+  "공매창립2026": "founder",  // 창립멤버 코드
+  "눈대신2026": "member"      // 일반멤버 코드
+};
+
 const NAVY="#1E4D8C", ACCENT="#F0A500", BG="#F4F7FC", WHITE="#FFFFFF";
 const TEXT="#1a2333", MUTED="#6b7a99", BORDER="#dde3f0", OK="#2ecc71", NG="#e74c3c";
+const GOLD="#F0A500";
 
 const REGIONS=["서울","경기","인천","부산","대구","광주","대전","울산","세종","강원","충북","충남","전북","전남","경북","경남","제주"];
 const TYPES=["아파트·빌라","단독·다가구","상가·근린","토지","공장·창고","기타"];
@@ -18,8 +25,12 @@ const ENT=["양호 (차량 가능)","협소 (소형차만)","도보만 가능","
 const EXT=["양호","노후하나 관리됨","훼손·방치","확인 불가"];
 const sc=s=>s==="매칭 대기"?ACCENT:s==="진행 중"?"#2a6cc4":s==="완료"?OK:MUTED;
 
-// ── 공통 컴포넌트 ──
 function Badge({l,c}){return <span style={{display:"inline-block",padding:"2px 10px",borderRadius:99,background:c+"22",color:c,fontSize:11,fontWeight:700}}>{l}</span>;}
+
+function MemberBadge({type}){
+  if(type==="founder") return <span style={{display:"inline-block",padding:"2px 8px",borderRadius:99,background:GOLD+"22",color:GOLD,fontSize:10,fontWeight:700,marginLeft:6}}>👑 창립멤버</span>;
+  return <span style={{display:"inline-block",padding:"2px 8px",borderRadius:99,background:"#6b7a9922",color:MUTED,fontSize:10,fontWeight:700,marginLeft:6}}>멤버</span>;
+}
 
 function Sel({label,val,set,opts}){
   return <div style={{marginBottom:12}}>
@@ -31,10 +42,10 @@ function Sel({label,val,set,opts}){
   </div>;
 }
 
-function Txt({label,val,set,ph}){
+function Txt({label,val,set,ph,type="text"}){
   return <div style={{marginBottom:12}}>
     {label&&<div style={{fontSize:13,fontWeight:600,marginBottom:4}}>{label}</div>}
-    <input value={val} onChange={e=>set(e.target.value)} placeholder={ph}
+    <input type={type} value={val} onChange={e=>set(e.target.value)} placeholder={ph}
       style={{width:"100%",padding:"10px 12px",borderRadius:8,border:`1.5px solid ${BORDER}`,fontSize:14,outline:"none"}}/>
   </div>;
 }
@@ -57,16 +68,19 @@ function CheckGroup({label,opts,val=[],set}){
   </div>;
 }
 
-// ── 메인 앱 ──
 export default function App(){
   const [screen,setScreen]=useState("login");
   const [user,setUser]=useState(null);
   const [reqs,setReqs]=useState([]);
+  const [members,setMembers]=useState([]);
   const [detail,setDetail]=useState(null);
 
-  // 로그인
+  // 로그인 폼
   const [nick,setNick]=useState("");
   const [loginReg,setLoginReg]=useState("");
+  const [inviteCode,setInviteCode]=useState("");
+  const [loginErr,setLoginErr]=useState("");
+  const [loginLoading,setLoginLoading]=useState(false);
 
   // 요청 등록
   const [step,setStep]=useState(1);
@@ -87,14 +101,17 @@ export default function App(){
   const [rDone,setRDone]=useState(false);
   const fileRef=useRef();
 
-  // Firestore 실시간 구독
+  // Firestore 구독
   useEffect(()=>{
     if(!user) return;
     const q=query(collection(db,"requests"),orderBy("createdAt","desc"));
     const unsub=onSnapshot(q,snap=>{
       setReqs(snap.docs.map(d=>({id:d.id,...d.data()})));
     });
-    return unsub;
+    const mUnsub=onSnapshot(collection(db,"members"),snap=>{
+      setMembers(snap.docs.map(d=>({id:d.id,...d.data()})));
+    });
+    return ()=>{unsub();mUnsub();};
   },[user]);
 
   useEffect(()=>{
@@ -102,11 +119,26 @@ export default function App(){
     if(s){setUser(JSON.parse(s));setScreen("feed");}
   },[]);
 
-  const doLogin=()=>{
-    if(!nick.trim()||!loginReg) return;
-    const u={nick:nick.trim(),region:loginReg};
-    sessionStorage.setItem("nd_u",JSON.stringify(u));
-    setUser(u); setScreen("feed");
+  const doLogin=async()=>{
+    if(!nick.trim()||!loginReg||!inviteCode.trim()){
+      setLoginErr("모든 항목을 입력해주세요.");return;
+    }
+    const memberType=CODES[inviteCode.trim()];
+    if(!memberType){
+      setLoginErr("초대 코드가 올바르지 않습니다. 채팅방 공지를 확인해주세요.");return;
+    }
+    setLoginLoading(true); setLoginErr("");
+    try {
+      await addDoc(collection(db,"members"),{
+        nick:nick.trim(), region:loginReg,
+        memberType, given:0, received:0,
+        joinedAt:serverTimestamp()
+      });
+      const u={nick:nick.trim(),region:loginReg,memberType};
+      sessionStorage.setItem("nd_u",JSON.stringify(u));
+      setUser(u); setScreen("feed");
+    } catch(e){ setLoginErr("오류가 발생했습니다. 다시 시도해주세요."); }
+    setLoginLoading(false);
   };
 
   const resetForm=()=>{
@@ -121,14 +153,12 @@ export default function App(){
       await addDoc(collection(db,"requests"),{
         region:fR, city:fC, type:fT, gongmae:fG||"기타",
         items:fI, detail:fD, deadline:fDl, reward:fRw,
-        requester:user.nick, status:"매칭 대기",
-        reqId:`REQ-${String(Date.now()).slice(-4)}`, acceptor:"",
-        createdAt:serverTimestamp()
+        requester:user.nick, requesterType:user.memberType,
+        status:"매칭 대기", reqId:`REQ-${String(Date.now()).slice(-4)}`,
+        acceptor:"", createdAt:serverTimestamp()
       });
       setSaveDone(true);
-    } catch(e){
-      setSaveErr(`등록 실패: ${e.message}`);
-    }
+    } catch(e){ setSaveErr(`등록 실패: ${e.message}`); }
     setSaving(false);
   };
 
@@ -154,8 +184,7 @@ export default function App(){
         reporter:user.nick, requester:rTarget.requester,
         region:rTarget.region, city:rTarget.city,
         occupancy:rOcc, entrance:rEnt, exterior:rExt,
-        memo:rMemo, photoUrls,
-        createdAt:serverTimestamp()
+        memo:rMemo, photoUrls, createdAt:serverTimestamp()
       });
       await updateDoc(doc(db,"requests",rTarget.id),{status:"완료",completedAt:serverTimestamp()});
       setRDone(true);
@@ -166,15 +195,14 @@ export default function App(){
   const canStep1=fR&&fC&&fT;
   const canStep2=fI.length>0&&fDl&&fRw;
   const myAccepted=reqs.filter(r=>r.acceptor===user?.nick&&r.status==="진행 중");
+  const founders=members.filter(m=>m.memberType==="founder");
+  const regularMembers=members.filter(m=>m.memberType==="member");
 
-  const goScreen=(s)=>{
-    if(s==="register") resetForm();
-    setScreen(s);
-  };
+  const goScreen=(s)=>{ if(s==="register") resetForm(); setScreen(s); };
 
   // ── 로그인 ──
   if(screen==="login") return (
-    <div style={{minHeight:"100vh",background:NAVY,display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",padding:24}}>
+    <div style={{minHeight:"100vh",background:NAVY,display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",padding:24,fontFamily:"'Noto Sans KR',sans-serif"}}>
       <div style={{textAlign:"center",marginBottom:32}}>
         <div style={{fontSize:56}}>👁</div>
         <div style={{fontSize:40,fontWeight:900,color:WHITE,letterSpacing:-1}}>눈대신</div>
@@ -182,11 +210,13 @@ export default function App(){
       </div>
       <div style={{background:WHITE,borderRadius:16,padding:"24px 20px",width:"100%",maxWidth:400}}>
         <div style={{fontSize:16,fontWeight:800,marginBottom:16,color:NAVY}}>평생회원 로그인</div>
+        {loginErr&&<div style={{background:NG+"15",border:`1px solid ${NG}`,borderRadius:8,padding:"10px 12px",marginBottom:12,fontSize:13,color:NG,fontWeight:600}}>{loginErr}</div>}
         <Txt label="카페 닉네임" val={nick} set={setNick} ph="네이버 카페 닉네임"/>
         <Sel label="거주 지역" val={loginReg} set={setLoginReg} opts={REGIONS}/>
-        <button onClick={doLogin} disabled={!nick.trim()||!loginReg}
-          style={{width:"100%",background:nick.trim()&&loginReg?NAVY:BORDER,color:WHITE,border:"none",borderRadius:8,padding:"13px",fontSize:15,fontWeight:700,cursor:nick.trim()&&loginReg?"pointer":"not-allowed",marginTop:8}}>
-          시작하기
+        <Txt label="초대 코드" val={inviteCode} set={setInviteCode} ph="채팅방 공지의 초대 코드 입력" type="password"/>
+        <button onClick={doLogin} disabled={loginLoading}
+          style={{width:"100%",background:NAVY,color:WHITE,border:"none",borderRadius:8,padding:"13px",fontSize:15,fontWeight:700,cursor:"pointer",marginTop:8,opacity:loginLoading?0.7:1}}>
+          {loginLoading?"확인 중...":"시작하기"}
         </button>
         <div style={{fontSize:11,color:MUTED,marginTop:10,textAlign:"center"}}>공매아재아카데미 평생회원 전용</div>
       </div>
@@ -195,14 +225,19 @@ export default function App(){
 
   // ── 상세 ──
   if(screen==="detail"&&detail) return (
-    <div style={{maxWidth:480,margin:"0 auto",minHeight:"100vh",background:BG}}>
+    <div style={{maxWidth:480,margin:"0 auto",minHeight:"100vh",background:BG,fontFamily:"'Noto Sans KR',sans-serif"}}>
       <div style={{background:NAVY,padding:"18px 16px",color:WHITE,display:"flex",alignItems:"center",gap:12}}>
         <span onClick={()=>goScreen("feed")} style={{cursor:"pointer",fontSize:24}}>←</span>
         <div><div style={{fontSize:11,opacity:0.7}}>{detail.reqId}</div><div style={{fontSize:18,fontWeight:900}}>{detail.region} {detail.city}</div></div>
       </div>
       <div style={{padding:"14px 14px 30px"}}>
         <div style={{background:WHITE,borderRadius:14,border:`1px solid ${BORDER}`,padding:"16px",marginBottom:10}}>
-          <div style={{display:"flex",gap:6,marginBottom:10,flexWrap:"wrap"}}><Badge l={detail.type} c={NAVY}/><Badge l={detail.gongmae} c={MUTED}/><Badge l={detail.status} c={sc(detail.status)}/></div>
+          <div style={{display:"flex",gap:6,marginBottom:10,flexWrap:"wrap"}}>
+            <Badge l={detail.type} c={NAVY}/>
+            <Badge l={detail.gongmae} c={MUTED}/>
+            <Badge l={detail.status} c={sc(detail.status)}/>
+            {detail.requesterType==="founder"&&<Badge l="👑 창립멤버" c={GOLD}/>}
+          </div>
           <div style={{fontSize:13,color:MUTED,marginBottom:4}}>요청 내용</div>
           <div style={{fontSize:14,lineHeight:1.7}}>{detail.detail||"내용 없음"}</div>
         </div>
@@ -236,7 +271,7 @@ export default function App(){
   );
 
   return (
-    <div style={{maxWidth:480,margin:"0 auto",minHeight:"100vh",background:BG}}>
+    <div style={{maxWidth:480,margin:"0 auto",minHeight:"100vh",background:BG,fontFamily:"'Noto Sans KR',sans-serif"}}>
       <div style={{paddingBottom:60}}>
 
         {/* ── 피드 ── */}
@@ -244,7 +279,10 @@ export default function App(){
           <div>
             <div style={{background:NAVY,padding:"20px 16px 16px",color:WHITE}}>
               <div style={{fontSize:11,opacity:0.6,letterSpacing:2,marginBottom:2}}>NUNDESHIN · 눈대신</div>
-              <div style={{fontSize:22,fontWeight:900}}>임장 요청 피드</div>
+              <div style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}>
+                <div style={{fontSize:22,fontWeight:900}}>임장 요청 피드</div>
+                {user?.memberType==="founder"&&<span style={{fontSize:11,background:GOLD+"33",color:GOLD,padding:"3px 10px",borderRadius:99,fontWeight:700}}>👑 창립멤버</span>}
+              </div>
               <div style={{display:"flex",gap:10,marginTop:12}}>
                 {[["매칭 대기","대기"],["진행 중","진행"],["완료","완료"]].map(([s,l])=>(
                   <div key={s} style={{flex:1,background:"rgba(255,255,255,0.15)",borderRadius:10,padding:"8px",textAlign:"center"}}>
@@ -266,12 +304,18 @@ export default function App(){
                   style={{background:WHITE,borderRadius:14,border:`1px solid ${BORDER}`,padding:"16px 18px",marginBottom:10,cursor:"pointer",boxShadow:"0 1px 4px rgba(30,77,140,0.06)"}}>
                   <div style={{display:"flex",justifyContent:"space-between",marginBottom:8}}>
                     <div>
-                      <div style={{fontSize:11,color:MUTED,marginBottom:2}}>{r.reqId}</div>
+                      <div style={{fontSize:11,color:MUTED,marginBottom:2,display:"flex",alignItems:"center"}}>
+                        {r.reqId}
+                        {r.requesterType==="founder"&&<span style={{marginLeft:6,fontSize:10,background:GOLD+"22",color:GOLD,padding:"1px 6px",borderRadius:99,fontWeight:700}}>👑</span>}
+                      </div>
                       <div style={{fontSize:16,fontWeight:800}}>{r.region} {r.city}</div>
                     </div>
                     <Badge l={r.status} c={sc(r.status)}/>
                   </div>
-                  <div style={{display:"flex",gap:6,marginBottom:8}}><Badge l={r.type} c={NAVY}/><Badge l={r.gongmae||"기타"} c={MUTED}/></div>
+                  <div style={{display:"flex",gap:6,marginBottom:8}}>
+                    <Badge l={r.type} c={NAVY}/>
+                    <Badge l={r.gongmae||"기타"} c={MUTED}/>
+                  </div>
                   <div style={{display:"flex",justifyContent:"space-between"}}>
                     <div style={{fontSize:12,color:MUTED}}>요청자: <b style={{color:TEXT}}>{r.requester}</b></div>
                     <div style={{fontSize:12,fontWeight:700,color:ACCENT}}>{r.reward}</div>
@@ -302,12 +346,8 @@ export default function App(){
                   <div style={{fontSize:60,marginBottom:16}}>✅</div>
                   <div style={{fontSize:22,fontWeight:900,color:NAVY,marginBottom:8}}>등록 완료!</div>
                   <div style={{fontSize:14,color:MUTED,lineHeight:1.8,marginBottom:32}}>{fR} {fC}<br/>지역 회원에게 알림이 발송됩니다.</div>
-                  <button onClick={()=>goScreen("feed")} style={{width:"100%",background:NAVY,color:WHITE,border:"none",borderRadius:10,padding:"15px",fontSize:16,fontWeight:700,cursor:"pointer",marginBottom:12}}>
-                    피드로 가기
-                  </button>
-                  <button onClick={resetForm} style={{width:"100%",background:"none",color:NAVY,border:`1.5px solid ${NAVY}`,borderRadius:10,padding:"13px",fontSize:14,fontWeight:600,cursor:"pointer"}}>
-                    새 요청 등록
-                  </button>
+                  <button onClick={()=>goScreen("feed")} style={{width:"100%",background:NAVY,color:WHITE,border:"none",borderRadius:10,padding:"15px",fontSize:16,fontWeight:700,cursor:"pointer",marginBottom:12}}>피드로 가기</button>
+                  <button onClick={resetForm} style={{width:"100%",background:"none",color:NAVY,border:`1.5px solid ${NAVY}`,borderRadius:10,padding:"13px",fontSize:14,fontWeight:600,cursor:"pointer"}}>새 요청 등록</button>
                 </div>
               ):step===1?(
                 <div style={{background:WHITE,borderRadius:14,border:`1px solid ${BORDER}`,padding:"18px"}}>
@@ -323,8 +363,8 @@ export default function App(){
                 </div>
               ):(
                 <div style={{background:WHITE,borderRadius:14,border:`1px solid ${BORDER}`,padding:"18px"}}>
-                  {fI.length===0&&<div style={{background:"#fff8e1",border:"1px solid #ffc107",borderRadius:8,padding:"10px 12px",marginBottom:12,fontSize:13,color:"#7a5c00",fontWeight:600}}>👆 아래 항목 중 1개 이상 선택해주세요</div>}
-                  {saveErr&&<div style={{background:NG+"15",border:`1px solid ${NG}`,borderRadius:8,padding:"10px 12px",marginBottom:12,fontSize:13,color:NG,fontWeight:600}}>⚠️ {saveErr}</div>}
+                  {fI.length===0&&<div style={{background:"#fff8e1",border:"1px solid #ffc107",borderRadius:8,padding:"10px 12px",marginBottom:12,fontSize:13,color:"#7a5c00",fontWeight:600}}>👆 확인 항목을 1개 이상 선택해주세요</div>}
+                  {saveErr&&<div style={{background:NG+"15",border:`1px solid ${NG}`,borderRadius:8,padding:"10px 12px",marginBottom:12,fontSize:13,color:NG}}>{saveErr}</div>}
                   <CheckGroup label="확인 항목 * (1개 이상)" opts={CHECKS} val={fI} set={setFI}/>
                   <Sel label="희망 기한 *" val={fDl} set={setFDl} opts={["2일 이내","3일 이내","5일 이내","1주일 이내","2주일 이내"]}/>
                   <Sel label="사례 *" val={fRw} set={setFRw} opts={["없음(품앗이)","커피 한 잔","교통비","협의"]}/>
@@ -344,19 +384,17 @@ export default function App(){
           </div>
         )}
 
-        {/* ── 리포트 제출 ── */}
+        {/* ── 리포트 ── */}
         {screen==="report"&&(
           <div>
             <div style={{background:NAVY,padding:"20px 16px",color:WHITE}}>
               <div style={{fontSize:20,fontWeight:900}}>임장 리포트 제출</div>
-              <div style={{fontSize:12,opacity:0.75,marginTop:4}}>완료한 임장 결과를 등록하세요</div>
             </div>
             <div style={{padding:"14px 14px 90px"}}>
               {rDone?(
                 <div style={{textAlign:"center",padding:"40px 20px"}}>
                   <div style={{fontSize:60,marginBottom:16}}>🎉</div>
                   <div style={{fontSize:22,fontWeight:900,color:NAVY,marginBottom:8}}>리포트 제출 완료</div>
-                  <div style={{fontSize:14,color:MUTED,marginBottom:24}}>품앗이 잔고에 반영됩니다</div>
                   <button onClick={()=>{setRDone(false);setRTarget(null);setROcc("");setREnt("");setRExt("");setRMemo("");setRPhotos([]);goScreen("feed");}}
                     style={{width:"100%",background:NAVY,color:WHITE,border:"none",borderRadius:10,padding:"14px",fontSize:15,fontWeight:700,cursor:"pointer"}}>
                     피드로 가기
@@ -366,7 +404,6 @@ export default function App(){
                 <div style={{background:WHITE,borderRadius:14,border:`1px solid ${BORDER}`,padding:"40px",textAlign:"center",color:MUTED}}>
                   <div style={{fontSize:28}}>📋</div>
                   <div style={{marginTop:8}}>진행 중인 임장이 없습니다</div>
-                  <div style={{fontSize:12,marginTop:6}}>피드에서 임장을 수락해주세요</div>
                 </div>
               ):(
                 <div>
@@ -392,7 +429,6 @@ export default function App(){
                         <button onClick={()=>fileRef.current.click()} style={{background:BG,border:`1.5px solid ${BORDER}`,borderRadius:8,padding:"10px 16px",fontSize:13,cursor:"pointer",color:NAVY,fontWeight:600}}>
                           사진 선택 ({rPhotos.length}장)
                         </button>
-                        {rPhotos.length>0&&<div style={{fontSize:11,color:OK,marginTop:6}}>{rPhotos.map(f=>f.name).join(", ")}</div>}
                       </div>
                       <button onClick={doReport} disabled={!rOcc||!rEnt||!rExt||rSaving}
                         style={{width:"100%",background:rOcc&&rEnt&&rExt&&!rSaving?NAVY:BORDER,color:WHITE,border:"none",borderRadius:8,padding:"13px",fontSize:14,fontWeight:700,cursor:rOcc&&rEnt&&rExt&&!rSaving?"pointer":"not-allowed"}}>
@@ -400,6 +436,64 @@ export default function App(){
                       </button>
                     </div>
                   )}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* ── 회원 목록 ── */}
+        {screen==="members"&&(
+          <div>
+            <div style={{background:NAVY,padding:"20px 16px 16px",color:WHITE}}>
+              <div style={{fontSize:20,fontWeight:900}}>회원 현황</div>
+              <div style={{display:"flex",gap:10,marginTop:12}}>
+                <div style={{flex:1,background:"rgba(255,255,255,0.15)",borderRadius:10,padding:"10px",textAlign:"center"}}>
+                  <div style={{fontSize:22,fontWeight:900,color:GOLD}}>{founders.length}</div>
+                  <div style={{fontSize:10,opacity:0.8}}>👑 창립멤버</div>
+                </div>
+                <div style={{flex:1,background:"rgba(255,255,255,0.15)",borderRadius:10,padding:"10px",textAlign:"center"}}>
+                  <div style={{fontSize:22,fontWeight:900}}>{regularMembers.length}</div>
+                  <div style={{fontSize:10,opacity:0.8}}>멤버</div>
+                </div>
+                <div style={{flex:1,background:"rgba(255,255,255,0.15)",borderRadius:10,padding:"10px",textAlign:"center"}}>
+                  <div style={{fontSize:22,fontWeight:900}}>{members.length}</div>
+                  <div style={{fontSize:10,opacity:0.8}}>전체</div>
+                </div>
+              </div>
+            </div>
+            <div style={{padding:"12px 14px 90px"}}>
+              {founders.length>0&&(
+                <>
+                  <div style={{fontSize:13,fontWeight:700,color:GOLD,marginBottom:8,marginTop:4}}>👑 창립멤버 {founders.length}명</div>
+                  {founders.map(m=>(
+                    <div key={m.id} style={{background:WHITE,borderRadius:12,border:`1px solid ${GOLD}33`,padding:"12px 16px",marginBottom:8,display:"flex",justifyContent:"space-between",alignItems:"center"}}>
+                      <div>
+                        <div style={{fontSize:14,fontWeight:700,color:TEXT}}>{m.nick}</div>
+                        <div style={{fontSize:12,color:MUTED}}>{m.region}</div>
+                      </div>
+                      <span style={{fontSize:10,background:GOLD+"22",color:GOLD,padding:"3px 8px",borderRadius:99,fontWeight:700}}>👑 창립</span>
+                    </div>
+                  ))}
+                </>
+              )}
+              {regularMembers.length>0&&(
+                <>
+                  <div style={{fontSize:13,fontWeight:700,color:MUTED,marginBottom:8,marginTop:16}}>멤버 {regularMembers.length}명</div>
+                  {regularMembers.map(m=>(
+                    <div key={m.id} style={{background:WHITE,borderRadius:12,border:`1px solid ${BORDER}`,padding:"12px 16px",marginBottom:8,display:"flex",justifyContent:"space-between",alignItems:"center"}}>
+                      <div>
+                        <div style={{fontSize:14,fontWeight:700,color:TEXT}}>{m.nick}</div>
+                        <div style={{fontSize:12,color:MUTED}}>{m.region}</div>
+                      </div>
+                      <span style={{fontSize:10,background:"#6b7a9922",color:MUTED,padding:"3px 8px",borderRadius:99,fontWeight:700}}>멤버</span>
+                    </div>
+                  ))}
+                </>
+              )}
+              {members.length===0&&(
+                <div style={{background:WHITE,borderRadius:14,border:`1px solid ${BORDER}`,padding:"40px",textAlign:"center",color:MUTED}}>
+                  <div style={{fontSize:13}}>아직 가입한 회원이 없습니다</div>
                 </div>
               )}
             </div>
@@ -416,7 +510,13 @@ export default function App(){
             <div style={{background:NAVY,padding:"24px 16px 20px",color:WHITE}}>
               <div style={{display:"flex",alignItems:"center",gap:12,marginBottom:16}}>
                 <div style={{width:50,height:50,borderRadius:99,background:"rgba(255,255,255,0.2)",display:"flex",alignItems:"center",justifyContent:"center",fontSize:24}}>👤</div>
-                <div><div style={{fontSize:18,fontWeight:900}}>{user.nick}</div><div style={{fontSize:12,opacity:0.75}}>{user.region}·평생회원</div></div>
+                <div>
+                  <div style={{display:"flex",alignItems:"center"}}>
+                    <div style={{fontSize:18,fontWeight:900}}>{user.nick}</div>
+                    {user.memberType==="founder"&&<span style={{marginLeft:8,fontSize:11,background:GOLD+"33",color:GOLD,padding:"2px 8px",borderRadius:99,fontWeight:700}}>👑 창립멤버</span>}
+                  </div>
+                  <div style={{fontSize:12,opacity:0.75,marginTop:2}}>{user.region} · 평생회원</div>
+                </div>
               </div>
               <div style={{display:"flex",gap:10}}>
                 {[[given,"도움 준"],[received,"도움 받"],[bal,"품앗이 잔고"]].map(([v,l],i)=>(
@@ -428,10 +528,6 @@ export default function App(){
               </div>
             </div>
             <div style={{padding:"14px 14px 90px"}}>
-              {bal<=-2&&<div style={{background:NG+"10",border:`1.5px solid ${NG}`,borderRadius:10,padding:14,marginBottom:12}}>
-                <div style={{fontSize:13,fontWeight:700,color:NG,marginBottom:4}}>품앗이 잔고 주의</div>
-                <div style={{fontSize:12}}>다음 요청 전 임장 1건 수행을 권고합니다.</div>
-              </div>}
               <div style={{fontSize:15,fontWeight:800,marginBottom:10}}>내 요청 현황</div>
               {mine.length===0
                 ?<div style={{background:WHITE,borderRadius:14,border:`1px solid ${BORDER}`,padding:"30px",textAlign:"center",color:MUTED}}>등록한 요청이 없습니다</div>
@@ -450,11 +546,11 @@ export default function App(){
 
       {/* ── 네비 ── */}
       <div style={{position:"fixed",bottom:0,left:0,right:0,background:WHITE,borderTop:`1px solid ${BORDER}`,display:"flex",zIndex:100,maxWidth:480,margin:"0 auto"}}>
-        {[{id:"feed",icon:"📋",label:"피드"},{id:"register",icon:"➕",label:"요청등록"},{id:"report",icon:"📝",label:"리포트"},{id:"mypage",icon:"👤",label:"내활동"}].map(t=>(
+        {[{id:"feed",icon:"📋",label:"피드"},{id:"register",icon:"➕",label:"요청등록"},{id:"report",icon:"📝",label:"리포트"},{id:"members",icon:"👥",label:"회원목록"},{id:"mypage",icon:"👤",label:"내활동"}].map(t=>(
           <div key={t.id} onClick={()=>goScreen(t.id)}
-            style={{flex:1,padding:"10px 4px 8px",textAlign:"center",cursor:"pointer",borderTop:`3px solid ${screen===t.id?NAVY:"transparent"}`,color:screen===t.id?NAVY:MUTED}}>
-            <div style={{fontSize:18}}>{t.icon}</div>
-            <div style={{fontSize:10,fontWeight:screen===t.id?700:500,marginTop:2}}>{t.label}</div>
+            style={{flex:1,padding:"8px 2px 6px",textAlign:"center",cursor:"pointer",borderTop:`3px solid ${screen===t.id?NAVY:"transparent"}`,color:screen===t.id?NAVY:MUTED}}>
+            <div style={{fontSize:16}}>{t.icon}</div>
+            <div style={{fontSize:9,fontWeight:screen===t.id?700:500,marginTop:1}}>{t.label}</div>
           </div>
         ))}
       </div>
