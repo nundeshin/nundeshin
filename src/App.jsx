@@ -2,19 +2,15 @@ import { useState, useEffect, useRef } from "react";
 import { db, storage } from "./firebase";
 import {
   collection, addDoc, onSnapshot, doc, updateDoc,
-  query, orderBy, serverTimestamp, getDocs
+  query, orderBy, serverTimestamp, where, getDocs, limit
 } from "firebase/firestore";
 import { ref, uploadBytes, getDownloadURL } from "firebase/storage";
 
-// ── 초대 코드 ──
-const CODES = {
-  "공매창립2026": "founder",  // 창립멤버 코드
-  "눈대신2026": "member"      // 일반멤버 코드
-};
+const FOUNDER_CODE = "공매창립2026";
+const MEMBER_CODE  = "눈대신2026";
 
 const NAVY="#1E4D8C", ACCENT="#F0A500", BG="#F4F7FC", WHITE="#FFFFFF";
-const TEXT="#1a2333", MUTED="#6b7a99", BORDER="#dde3f0", OK="#2ecc71", NG="#e74c3c";
-const GOLD="#F0A500";
+const TEXT="#1a2333", MUTED="#6b7a99", BORDER="#dde3f0", OK="#2ecc71", NG="#e74c3c", GOLD="#F0A500";
 
 const REGIONS=["서울","경기","인천","부산","대구","광주","대전","울산","세종","강원","충북","충남","전북","전남","경북","경남","제주"];
 const TYPES=["아파트·빌라","단독·다가구","상가·근린","토지","공장·창고","기타"];
@@ -26,11 +22,6 @@ const EXT=["양호","노후하나 관리됨","훼손·방치","확인 불가"];
 const sc=s=>s==="매칭 대기"?ACCENT:s==="진행 중"?"#2a6cc4":s==="완료"?OK:MUTED;
 
 function Badge({l,c}){return <span style={{display:"inline-block",padding:"2px 10px",borderRadius:99,background:c+"22",color:c,fontSize:11,fontWeight:700}}>{l}</span>;}
-
-function MemberBadge({type}){
-  if(type==="founder") return <span style={{display:"inline-block",padding:"2px 8px",borderRadius:99,background:GOLD+"22",color:GOLD,fontSize:10,fontWeight:700,marginLeft:6}}>👑 창립멤버</span>;
-  return <span style={{display:"inline-block",padding:"2px 8px",borderRadius:99,background:"#6b7a9922",color:MUTED,fontSize:10,fontWeight:700,marginLeft:6}}>멤버</span>;
-}
 
 function Sel({label,val,set,opts}){
   return <div style={{marginBottom:12}}>
@@ -75,7 +66,8 @@ export default function App(){
   const [members,setMembers]=useState([]);
   const [detail,setDetail]=useState(null);
 
-  // 로그인 폼
+  // 로그인 상태 (신규 / 기존)
+  const [loginMode,setLoginMode]=useState("returning"); // returning | new
   const [nick,setNick]=useState("");
   const [loginReg,setLoginReg]=useState("");
   const [inviteCode,setInviteCode]=useState("");
@@ -114,30 +106,58 @@ export default function App(){
     return ()=>{unsub();mUnsub();};
   },[user]);
 
+  // 자동 로그인 (로컬 저장된 유저)
   useEffect(()=>{
     const s=sessionStorage.getItem("nd_u");
     if(s){setUser(JSON.parse(s));setScreen("feed");}
   },[]);
 
-  const doLogin=async()=>{
+  // ── 기존 회원 로그인 (닉네임만)
+  const doReturningLogin=async()=>{
+    if(!nick.trim()){setLoginErr("닉네임을 입력해주세요.");return;}
+    setLoginLoading(true); setLoginErr("");
+    try {
+      const q=query(collection(db,"members"),where("nick","==",nick.trim()),limit(1));
+      const snap=await getDocs(q);
+      if(snap.empty){
+        setLoginErr("등록된 닉네임이 없습니다. 신규 가입을 선택해주세요.");
+        setLoginLoading(false);return;
+      }
+      const data=snap.docs[0].data();
+      const u={nick:data.nick,region:data.region,memberType:data.memberType};
+      sessionStorage.setItem("nd_u",JSON.stringify(u));
+      setUser(u); setScreen("feed");
+    } catch(e){setLoginErr("오류가 발생했습니다. 다시 시도해주세요.");}
+    setLoginLoading(false);
+  };
+
+  // ── 신규 가입 (초대코드 필요)
+  const doNewJoin=async()=>{
     if(!nick.trim()||!loginReg||!inviteCode.trim()){
       setLoginErr("모든 항목을 입력해주세요.");return;
     }
-    const memberType=CODES[inviteCode.trim()];
-    if(!memberType){
-      setLoginErr("초대 코드가 올바르지 않습니다. 채팅방 공지를 확인해주세요.");return;
-    }
+    let memberType="";
+    if(inviteCode.trim()===FOUNDER_CODE) memberType="founder";
+    else if(inviteCode.trim()===MEMBER_CODE) memberType="member";
+    else {setLoginErr("초대 코드가 올바르지 않습니다.");return;}
+
     setLoginLoading(true); setLoginErr("");
     try {
+      // 닉네임 중복 확인
+      const q=query(collection(db,"members"),where("nick","==",nick.trim()),limit(1));
+      const snap=await getDocs(q);
+      if(!snap.empty){
+        setLoginErr("이미 사용 중인 닉네임입니다.");
+        setLoginLoading(false);return;
+      }
       await addDoc(collection(db,"members"),{
-        nick:nick.trim(), region:loginReg,
-        memberType, given:0, received:0,
-        joinedAt:serverTimestamp()
+        nick:nick.trim(), region:loginReg, memberType,
+        given:0, received:0, joinedAt:serverTimestamp()
       });
       const u={nick:nick.trim(),region:loginReg,memberType};
       sessionStorage.setItem("nd_u",JSON.stringify(u));
       setUser(u); setScreen("feed");
-    } catch(e){ setLoginErr("오류가 발생했습니다. 다시 시도해주세요."); }
+    } catch(e){setLoginErr("오류가 발생했습니다. 다시 시도해주세요.");}
     setLoginLoading(false);
   };
 
@@ -158,7 +178,7 @@ export default function App(){
         acceptor:"", createdAt:serverTimestamp()
       });
       setSaveDone(true);
-    } catch(e){ setSaveErr(`등록 실패: ${e.message}`); }
+    } catch(e){setSaveErr(`등록 실패: ${e.message}`);}
     setSaving(false);
   };
 
@@ -197,10 +217,9 @@ export default function App(){
   const myAccepted=reqs.filter(r=>r.acceptor===user?.nick&&r.status==="진행 중");
   const founders=members.filter(m=>m.memberType==="founder");
   const regularMembers=members.filter(m=>m.memberType==="member");
-
   const goScreen=(s)=>{ if(s==="register") resetForm(); setScreen(s); };
 
-  // ── 로그인 ──
+  // ── 로그인 화면 ──
   if(screen==="login") return (
     <div style={{minHeight:"100vh",background:NAVY,display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",padding:24,fontFamily:"'Noto Sans KR',sans-serif"}}>
       <div style={{textAlign:"center",marginBottom:32}}>
@@ -209,16 +228,45 @@ export default function App(){
         <div style={{fontSize:13,color:"rgba(255,255,255,0.7)",marginTop:6}}>현장을 대신 봐드립니다</div>
       </div>
       <div style={{background:WHITE,borderRadius:16,padding:"24px 20px",width:"100%",maxWidth:400}}>
-        <div style={{fontSize:16,fontWeight:800,marginBottom:16,color:NAVY}}>평생회원 로그인</div>
+
+        {/* 탭 */}
+        <div style={{display:"flex",background:BG,borderRadius:10,padding:3,marginBottom:20}}>
+          {[["returning","기존 회원"],["new","신규 가입"]].map(([k,l])=>(
+            <div key={k} onClick={()=>{setLoginMode(k);setLoginErr("");}} style={{flex:1,textAlign:"center",padding:"9px",borderRadius:8,background:loginMode===k?WHITE:"transparent",color:loginMode===k?NAVY:MUTED,fontWeight:loginMode===k?700:500,fontSize:14,cursor:"pointer",boxShadow:loginMode===k?"0 1px 4px rgba(0,0,0,0.08)":"none"}}>
+              {l}
+            </div>
+          ))}
+        </div>
+
         {loginErr&&<div style={{background:NG+"15",border:`1px solid ${NG}`,borderRadius:8,padding:"10px 12px",marginBottom:12,fontSize:13,color:NG,fontWeight:600}}>{loginErr}</div>}
-        <Txt label="카페 닉네임" val={nick} set={setNick} ph="네이버 카페 닉네임"/>
-        <Sel label="거주 지역" val={loginReg} set={setLoginReg} opts={REGIONS}/>
-        <Txt label="초대 코드" val={inviteCode} set={setInviteCode} ph="채팅방 공지의 초대 코드 입력" type="password"/>
-        <button onClick={doLogin} disabled={loginLoading}
-          style={{width:"100%",background:NAVY,color:WHITE,border:"none",borderRadius:8,padding:"13px",fontSize:15,fontWeight:700,cursor:"pointer",marginTop:8,opacity:loginLoading?0.7:1}}>
-          {loginLoading?"확인 중...":"시작하기"}
-        </button>
-        <div style={{fontSize:11,color:MUTED,marginTop:10,textAlign:"center"}}>공매아재아카데미 평생회원 전용</div>
+
+        {/* 기존 회원 */}
+        {loginMode==="returning"&&(
+          <>
+            <div style={{fontSize:13,color:MUTED,marginBottom:12,lineHeight:1.6}}>이전에 가입하셨다면 닉네임만 입력하세요.</div>
+            <Txt label="카페 닉네임" val={nick} set={setNick} ph="네이버 카페 닉네임"/>
+            <button onClick={doReturningLogin} disabled={loginLoading}
+              style={{width:"100%",background:NAVY,color:WHITE,border:"none",borderRadius:8,padding:"13px",fontSize:15,fontWeight:700,cursor:"pointer",opacity:loginLoading?0.7:1}}>
+              {loginLoading?"확인 중...":"로그인"}
+            </button>
+          </>
+        )}
+
+        {/* 신규 가입 */}
+        {loginMode==="new"&&(
+          <>
+            <div style={{fontSize:13,color:MUTED,marginBottom:12,lineHeight:1.6}}>처음 가입하신다면 초대 코드가 필요합니다.</div>
+            <Txt label="카페 닉네임" val={nick} set={setNick} ph="네이버 카페 닉네임"/>
+            <Sel label="거주 지역" val={loginReg} set={setLoginReg} opts={REGIONS}/>
+            <Txt label="초대 코드" val={inviteCode} set={setInviteCode} ph="채팅방 공지의 초대 코드" type="password"/>
+            <button onClick={doNewJoin} disabled={loginLoading}
+              style={{width:"100%",background:NAVY,color:WHITE,border:"none",borderRadius:8,padding:"13px",fontSize:15,fontWeight:700,cursor:"pointer",opacity:loginLoading?0.7:1}}>
+              {loginLoading?"처리 중...":"가입하기"}
+            </button>
+          </>
+        )}
+
+        <div style={{fontSize:11,color:MUTED,marginTop:12,textAlign:"center"}}>공매아재아카데미 평생회원 전용</div>
       </div>
     </div>
   );
@@ -313,8 +361,7 @@ export default function App(){
                     <Badge l={r.status} c={sc(r.status)}/>
                   </div>
                   <div style={{display:"flex",gap:6,marginBottom:8}}>
-                    <Badge l={r.type} c={NAVY}/>
-                    <Badge l={r.gongmae||"기타"} c={MUTED}/>
+                    <Badge l={r.type} c={NAVY}/><Badge l={r.gongmae||"기타"} c={MUTED}/>
                   </div>
                   <div style={{display:"flex",justifyContent:"space-between"}}>
                     <div style={{fontSize:12,color:MUTED}}>요청자: <b style={{color:TEXT}}>{r.requester}</b></div>
@@ -469,7 +516,7 @@ export default function App(){
                   {founders.map(m=>(
                     <div key={m.id} style={{background:WHITE,borderRadius:12,border:`1px solid ${GOLD}33`,padding:"12px 16px",marginBottom:8,display:"flex",justifyContent:"space-between",alignItems:"center"}}>
                       <div>
-                        <div style={{fontSize:14,fontWeight:700,color:TEXT}}>{m.nick}</div>
+                        <div style={{fontSize:14,fontWeight:700}}>{m.nick}</div>
                         <div style={{fontSize:12,color:MUTED}}>{m.region}</div>
                       </div>
                       <span style={{fontSize:10,background:GOLD+"22",color:GOLD,padding:"3px 8px",borderRadius:99,fontWeight:700}}>👑 창립</span>
@@ -483,7 +530,7 @@ export default function App(){
                   {regularMembers.map(m=>(
                     <div key={m.id} style={{background:WHITE,borderRadius:12,border:`1px solid ${BORDER}`,padding:"12px 16px",marginBottom:8,display:"flex",justifyContent:"space-between",alignItems:"center"}}>
                       <div>
-                        <div style={{fontSize:14,fontWeight:700,color:TEXT}}>{m.nick}</div>
+                        <div style={{fontSize:14,fontWeight:700}}>{m.nick}</div>
                         <div style={{fontSize:12,color:MUTED}}>{m.region}</div>
                       </div>
                       <span style={{fontSize:10,background:"#6b7a9922",color:MUTED,padding:"3px 8px",borderRadius:99,fontWeight:700}}>멤버</span>
